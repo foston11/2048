@@ -1,4 +1,5 @@
 //! Графическая версия 2048.
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 mod gui;
 
@@ -12,12 +13,13 @@ use gui::draw::{View, HEIGHT, WIDTH};
 use gui::effects::{ease_out_back, ease_out_cubic, Effects};
 use gui::sound::{Sfx, Sounds};
 use gui::theme::{mix, with_alpha, Theme};
-use puzzle2048::game::{target_for, Cell, Dir, Game, MoveResult, MAX_SIZE, MIN_SIZE};
+use puzzle2048::game::{Cell, Dir, Game, MoveResult};
 use puzzle2048::storage::{self, Save};
 
+/// Размер поля фиксирован.
+const SIZE: usize = 4;
 const SLIDE_TIME: f32 = 0.11;
 const POP_TIME: f32 = 0.18;
-const UNDO_LIMIT: usize = 5;
 const BOARD: Rect = Rect { x: 24.0, y: 180.0, w: 512.0, h: 512.0 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -49,7 +51,6 @@ struct App {
     /// Сколько секунд назад показано (или запланировано, если < 0) окно.
     overlay_time: f32,
     anim: Option<Anim>,
-    history: Vec<Game>,
     effects: Effects,
     hover: HashMap<&'static str, f32>,
     /// Клик в этом кадре; первая нажатая кнопка забирает его.
@@ -61,7 +62,6 @@ struct App {
     record_before: u32,
     fade: f32,
     fullscreen: bool,
-    quit: bool,
 }
 
 fn seed() -> u64 {
@@ -92,13 +92,11 @@ fn scaled(r: Rect, k: f32) -> Rect {
 
 impl App {
     fn theme(&self) -> Theme {
-        Theme::new(self.save.dark)
+        Theme::new()
     }
 
     fn play(&self, sfx: Sfx) {
-        if self.save.sound {
-            self.sounds.play(sfx);
-        }
+        self.sounds.play(sfx);
     }
 
     fn persist(&self) {
@@ -118,11 +116,9 @@ impl App {
     }
 
     fn new_game(&mut self) {
-        let game = Game::new(self.save.size, seed());
-        self.record_before = self.save.best(game.size());
-        self.save.game = Some(game);
+        self.record_before = self.save.best;
+        self.save.game = Some(Game::new(SIZE, seed()));
         self.save.win_seen = false;
-        self.history.clear();
         self.shown_score = 0.0;
         self.persist();
         self.go(Screen::Playing);
@@ -133,8 +129,8 @@ impl App {
             return self.new_game();
         };
         self.shown_score = game.score() as f32;
-        self.record_before = self.save.best(game.size());
         let over = game.is_over();
+        self.record_before = self.save.best;
         self.go(Screen::Playing);
         if over {
             self.overlay = Some(Overlay::Over);
@@ -151,20 +147,15 @@ impl App {
             return;
         }
         self.land();
-        // Предыдущий ход мог только что открыть окно победы.
+        // Предыдущий ход мог только что открыть окно победы или поражения.
         if self.overlay.is_some() {
             return;
         }
         let Some(game) = &mut self.save.game else { return };
-        let before = game.clone();
         let Some(result) = game.make_move(dir) else { return };
+        let score = game.score();
 
-        let (size, score) = (game.size(), game.score());
-        self.history.push(before);
-        if self.history.len() > UNDO_LIMIT {
-            self.history.remove(0);
-        }
-        self.save.record(size, score);
+        self.save.record(score);
         self.anim = Some(Anim { result, time: 0.0, landed: false });
         self.persist();
     }
@@ -179,12 +170,12 @@ impl App {
         let merges = anim.result.merges.clone();
         let gained = anim.result.gained;
         let Some(game) = &self.save.game else { return };
-        let (size, won, over) = (game.size(), game.is_won(), game.is_over());
+        let (won, over) = (game.is_won(), game.is_over());
         let theme = self.theme();
 
         let mut biggest = 0;
         for &(cell, value) in &merges {
-            let r = cell_at(size, cell);
+            let r = cell_at(SIZE, cell);
             let count = 8 + value.trailing_zeros() as usize * 2;
             self.effects.burst(r.center(), r.w * 0.45, theme.tile(value).0, count, r.w * 3.0);
             biggest = biggest.max(value);
@@ -208,17 +199,6 @@ impl App {
             self.overlay = Some(Overlay::Over);
             self.overlay_time = -0.7;
         }
-    }
-
-    fn undo(&mut self) {
-        let Some(previous) = self.history.pop() else { return };
-        self.shown_score = previous.score() as f32;
-        self.save.game = Some(previous);
-        self.anim = None;
-        self.overlay = None;
-        self.effects.clear();
-        self.play(Sfx::Click);
-        self.persist();
     }
 
     /// Кнопка с подсветкой при наведении. Возвращает `true` при клике.
@@ -251,23 +231,15 @@ impl App {
     fn confirm_button(&mut self, view: View, id: &'static str, r: Rect, label: &str, primary: bool, risky: bool) -> bool {
         let armed = self.confirm.is_some_and(|(c, _)| c == id);
         let text = if armed { "Точно заново?" } else { label };
-        self.button(view, id, r, text, primary, true) && self.confirmed(id, risky)
-    }
-
-    /// `true`, если действие не рискованное или это повторное нажатие.
-    fn confirmed(&mut self, id: &'static str, risky: bool) -> bool {
-        if risky && !self.confirm.is_some_and(|(c, _)| c == id) {
+        if !self.button(view, id, r, text, primary, true) {
+            return false;
+        }
+        if risky && !armed {
             self.confirm = Some((id, 2.5));
             return false;
         }
         self.confirm = None;
         true
-    }
-
-    /// Перезапуск с клавиатуры: посреди партии нужно нажать дважды.
-    fn restart_confirmed(&mut self) -> bool {
-        let risky = self.save.game.as_ref().is_some_and(|g| g.score() > 0 && !g.is_over());
-        self.confirmed("restart", risky)
     }
 
     fn update(&mut self, dt: f32) {
@@ -318,14 +290,6 @@ impl App {
             self.fullscreen = !self.fullscreen;
             set_fullscreen(self.fullscreen);
         }
-        if pressed(&[KeyCode::M]) {
-            self.save.sound = !self.save.sound;
-            self.persist();
-        }
-        if pressed(&[KeyCode::T]) {
-            self.save.dark = !self.save.dark;
-            self.persist();
-        }
 
         if self.screen == Screen::Menu {
             if pressed(&[KeyCode::Enter, KeyCode::Space]) {
@@ -340,12 +304,6 @@ impl App {
 
         if pressed(&[KeyCode::Escape]) {
             return self.go(Screen::Menu);
-        }
-        if pressed(&[KeyCode::U, KeyCode::Z, KeyCode::Backspace]) {
-            self.undo();
-        }
-        if pressed(&[KeyCode::R]) && self.restart_confirmed() {
-            return self.new_game();
         }
         let keys = [
             (Dir::Left, [KeyCode::Left, KeyCode::A, KeyCode::H]),
@@ -407,53 +365,24 @@ impl App {
         // Логотип из четырёх плиток.
         for (i, (digit, value)) in [("2", 8), ("0", 64), ("4", 512), ("8", 2048)].iter().enumerate() {
             let bob = (time * 2.0 - i as f32 * 0.6).sin() * 6.0;
-            let r = Rect::new(76.0 + i as f32 * 104.0, 70.0 + bob, 96.0, 96.0);
+            let r = Rect::new(76.0 + i as f32 * 104.0, 130.0 + bob, 96.0, 96.0);
             let (bg, fg) = theme.tile(*value);
             view.rrect(Rect::new(r.x, r.y + 5.0, r.w, r.h), 16.0, Color::new(0.0, 0.0, 0.0, 0.22));
             view.rrect(r, 16.0, bg);
             view.text(digit, r.center(), 62.0, &self.black, fg);
         }
-        let goal = format!("Соберите плитку {}", target_for(self.save.size));
-        view.text(&goal, vec2(WIDTH / 2.0, 212.0), 22.0, &self.bold, theme.text_soft);
 
         let wide = |y| Rect::new(120.0, y, 320.0, 58.0);
         let resume = self.can_resume();
-        if resume && self.button(view, "resume", wide(256.0), "Продолжить", true, true) {
+        if self.button(view, "resume", wide(300.0), "Продолжить", resume, resume) {
             return self.resume();
         }
-        let new_y = if resume { 328.0 } else { 292.0 };
-        if self.confirm_button(view, "new", wide(new_y), "Новая игра", !resume, resume) {
+        if self.confirm_button(view, "new", wide(376.0), "Новая игра", !resume, resume) {
             return self.new_game();
         }
 
-        view.text("Размер поля", vec2(WIDTH / 2.0, 426.0), 18.0, &self.bold, theme.text_soft);
-        const IDS: [&str; 4] = ["s3", "s4", "s5", "s6"];
-        for (i, size) in (MIN_SIZE..=MAX_SIZE).enumerate() {
-            let r = Rect::new(82.0 + i as f32 * 101.0, 448.0, 93.0, 52.0);
-            let label = format!("{size}×{size}");
-            let selected = self.save.size == size;
-            if self.button(view, IDS[i], r, &label, selected, true) {
-                self.save.size = size;
-                self.persist();
-            }
-        }
-        let best = format!("Рекорд: {}", self.save.best(self.save.size));
-        view.text(&best, vec2(WIDTH / 2.0, 532.0), 22.0, &self.bold, theme.text);
-
-        let theme_label = if self.save.dark { "Тема: тёмная" } else { "Тема: светлая" };
-        if self.button(view, "theme", Rect::new(82.0, 570.0, 194.0, 48.0), theme_label, false, true) {
-            self.save.dark = !self.save.dark;
-            self.persist();
-        }
-        let sound_label = if self.save.sound { "Звук: вкл" } else { "Звук: выкл" };
-        if self.button(view, "sound", Rect::new(284.0, 570.0, 194.0, 48.0), sound_label, false, true) {
-            self.save.sound = !self.save.sound;
-            self.persist();
-        }
-        if self.button(view, "quit", Rect::new(180.0, 640.0, 200.0, 48.0), "Выход", false, true) {
-            self.quit = true;
-        }
-        view.text("Enter — играть   F11 — весь экран", vec2(WIDTH / 2.0, 732.0), 16.0, &self.bold, theme.text_soft);
+        let best = format!("Рекорд: {}", self.save.best);
+        view.text(&best, vec2(WIDTH / 2.0, 490.0), 22.0, &self.bold, theme.text_soft);
     }
 
     fn score_box(&self, view: View, r: Rect, title: &str, value: u32) {
@@ -518,13 +447,12 @@ impl App {
             return self.go(Screen::Menu);
         };
         let theme = self.theme();
-        let size = game.size();
 
         view.text("2048", vec2(104.0, 52.0), 58.0, &self.black, theme.text);
         let goal = format!("цель: {}", game.target());
         view.text(&goal, vec2(104.0, 90.0), 16.0, &self.bold, theme.text_soft);
         self.score_box(view, Rect::new(284.0, 24.0, 124.0, 68.0), "СЧЁТ", self.shown_score.round() as u32);
-        self.score_box(view, Rect::new(412.0, 24.0, 124.0, 68.0), "РЕКОРД", self.save.best(size));
+        self.score_box(view, Rect::new(412.0, 24.0, 124.0, 68.0), "РЕКОРД", self.save.best);
 
         // Пока открыто окно, кнопки под ним не нажимаются.
         let click = if self.overlay.is_some() { self.click.take() } else { None };
@@ -532,26 +460,9 @@ impl App {
         if self.button(view, "menu", Rect::new(24.0, 114.0, 130.0, 46.0), "Меню", false, true) {
             return self.go(Screen::Menu);
         }
-        let undo = format!("Отменить ({})", self.history.len());
-        let can_undo = !self.history.is_empty();
-        if self.button(view, "undo", Rect::new(166.0, 114.0, 196.0, 46.0), &undo, false, can_undo) {
-            self.undo();
-            return;
-        }
-        let risky = game.score() > 0 && !game.is_over();
-        if self.confirm_button(view, "restart", Rect::new(374.0, 114.0, 162.0, 46.0), "Заново", true, risky) {
-            return self.new_game();
-        }
 
         let shaken = view.shifted(self.effects.offset());
         self.draw_board(shaken, &game);
-        view.text(
-            "Стрелки, WASD или свайп мышью · U — отмена · R — заново",
-            vec2(WIDTH / 2.0, 728.0),
-            16.0,
-            &self.bold,
-            theme.text_soft,
-        );
 
         self.effects.draw_floaters(view, &self.black, theme.accent);
         self.click = click;
@@ -595,11 +506,7 @@ impl App {
             }
             Overlay::Over => {
                 if self.button(view, "again", wide(420.0), "Сыграть ещё", true, true) {
-                    return self.new_game();
-                }
-                let can_undo = !self.history.is_empty();
-                if self.button(view, "back", wide(484.0), "Отменить ход", false, can_undo) {
-                    self.undo();
+                    self.new_game();
                 }
             }
         }
@@ -650,7 +557,6 @@ async fn main() {
         overlay: None,
         overlay_time: 0.0,
         anim: None,
-        history: Vec::new(),
         effects: Effects::default(),
         hover: HashMap::new(),
         click: None,
@@ -660,11 +566,10 @@ async fn main() {
         record_before: 0,
         fade: 1.0,
         fullscreen: false,
-        quit: false,
     };
     macroquad::rand::srand(seed());
 
-    while !app.quit {
+    loop {
         app.frame();
         next_frame().await;
     }
