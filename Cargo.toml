@@ -1,0 +1,9 @@
+[package]
+name = "puzzle2048"
+version = "0.1.0"
+edition = "2024"
+default-run = "puzzle2048"
+
+[dependencies]
+crossterm = "0.28"
+macroquad = { version = "0.4.16", features = ["audio"] }
