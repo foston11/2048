@@ -20,6 +20,8 @@ use puzzle2048::storage::{self, Save};
 const SIZE: usize = 4;
 const SLIDE_TIME: f32 = 0.11;
 const POP_TIME: f32 = 0.18;
+/// Длительность волны по «2048» после нажатия.
+const LOGO_TIME: f32 = 0.75;
 const BOARD: Rect = Rect { x: 24.0, y: 180.0, w: 512.0, h: 512.0 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -30,6 +32,7 @@ enum Screen {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Overlay {
+    Pause,
     Win,
     Over,
 }
@@ -62,6 +65,8 @@ struct App {
     record_before: u32,
     fade: f32,
     fullscreen: bool,
+    /// Сколько секунд прошло после нажатия на «2048».
+    logo_age: f32,
 }
 
 fn seed() -> u64 {
@@ -113,6 +118,7 @@ impl App {
         self.confirm = None;
         self.swipe_from = None;
         self.effects.clear();
+        self.logo_age = LOGO_TIME;
     }
 
     fn new_game(&mut self) {
@@ -201,30 +207,82 @@ impl App {
         }
     }
 
-    /// Кнопка с подсветкой при наведении. Возвращает `true` при клике.
-    fn button(&mut self, view: View, id: &'static str, r: Rect, label: &str, primary: bool, enabled: bool) -> bool {
-        let theme = self.theme();
-        let mouse = view.mouse();
-        let over = enabled && r.contains(mouse);
+    /// Наведение и клик по области. Возвращает (подсветка, нажата, клик).
+    fn hit(&mut self, view: View, id: &'static str, r: Rect, enabled: bool) -> (f32, bool, bool) {
+        let over = enabled && r.contains(view.mouse());
         let h = self.hover.entry(id).or_insert(0.0);
         *h += ((over as u8 as f32) - *h) * (get_frame_time() * 14.0).min(1.0);
         let h = *h;
-
         let pressed = over && is_mouse_button_down(MouseButton::Left);
-        let lift = if pressed { 1.0 } else { -3.0 * h };
-        let base = if primary { theme.accent } else { theme.panel };
-        let alpha = if enabled { 1.0 } else { 0.4 };
-        let body = Rect::new(r.x, r.y + lift, r.w, r.h);
-        view.rrect(Rect::new(r.x, r.y + 3.0, r.w, r.h), 14.0, Color::new(0.0, 0.0, 0.0, 0.18 * alpha));
-        view.rrect(body, 14.0, with_alpha(mix(base, WHITE, 0.12 * h), alpha));
-        view.text(label, body.center(), 20.0, &self.bold, with_alpha(WHITE, alpha));
-
         let clicked = enabled && self.click.is_some_and(|p| r.contains(p));
         if clicked {
             self.click = None;
             self.play(Sfx::Click);
         }
+        (h, pressed, clicked)
+    }
+
+    /// Плоская кнопка. Возвращает `true` при клике.
+    fn button(&mut self, view: View, id: &'static str, r: Rect, label: &str, primary: bool, enabled: bool) -> bool {
+        let theme = self.theme();
+        let (h, pressed, clicked) = self.hit(view, id, r, enabled);
+        let (base, fg) = if primary { (theme.accent, WHITE) } else { (theme.panel, theme.text) };
+        let alpha = if enabled { 1.0 } else { 0.4 };
+        let body = if pressed { scaled(r, 0.97) } else { scaled(r, 1.0 + 0.02 * h) };
+        view.rrect(body, r.h / 2.0, with_alpha(mix(base, BLACK, 0.05 * h), alpha));
+        view.text(label, body.center(), 20.0, &self.bold, with_alpha(fg, alpha));
         clicked
+    }
+
+    /// Круглая кнопка паузы; на паузе показывает «продолжить».
+    fn pause_button(&mut self, view: View, r: Rect, paused: bool) -> bool {
+        let theme = self.theme();
+        let (h, pressed, clicked) = self.hit(view, "pause", r, true);
+        let body = if pressed { scaled(r, 0.94) } else { scaled(r, 1.0 + 0.05 * h) };
+        view.rrect(body, body.w / 2.0, mix(theme.panel, BLACK, 0.05 * h));
+        let c = body.center();
+        if paused {
+            view.triangle(c + vec2(-5.0, -9.0), c + vec2(-5.0, 9.0), c + vec2(10.0, 0.0), theme.text);
+        } else {
+            for x in [-7.0, 2.0] {
+                view.rrect(Rect::new(c.x + x, c.y - 9.0, 5.0, 18.0), 2.0, theme.text);
+            }
+        }
+        clicked
+    }
+
+    fn toggle_pause(&mut self) {
+        match self.overlay {
+            Some(Overlay::Pause) => {
+                self.overlay = None;
+                self.confirm = None;
+            }
+            None => {
+                // Доводим ход: он мог закончить игру.
+                self.land();
+                if self.overlay.is_none() {
+                    self.overlay = Some(Overlay::Pause);
+                    self.overlay_time = 0.0;
+                    self.swipe_from = None;
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Волна по «2048»: подъём `i`-го элемента, от 0 до 1 и обратно.
+    fn wave(&self, i: usize) -> f32 {
+        let t = (self.logo_age - i as f32 * 0.08) / (LOGO_TIME - 0.24);
+        if (0.0..1.0).contains(&t) {
+            (t * std::f32::consts::PI).sin()
+        } else {
+            0.0
+        }
+    }
+
+    fn poke_logo(&mut self) {
+        self.logo_age = 0.0;
+        self.play(Sfx::Merge(128));
     }
 
     /// Кнопка, требующая второго нажатия, если `risky`.
@@ -245,6 +303,7 @@ impl App {
     fn update(&mut self, dt: f32) {
         self.fade = (self.fade - dt * 4.0).max(0.0);
         self.effects.update(dt);
+        self.logo_age = (self.logo_age + dt).min(LOGO_TIME);
         if let Some((_, left)) = &mut self.confirm {
             *left -= dt;
             if *left <= 0.0 {
@@ -271,6 +330,7 @@ impl App {
                         self.play(Sfx::Win);
                     }
                     Overlay::Over => self.play(Sfx::Lose),
+                    Overlay::Pause => {}
                 }
             }
         }
@@ -303,7 +363,7 @@ impl App {
         }
 
         if pressed(&[KeyCode::Escape]) {
-            return self.go(Screen::Menu);
+            return self.toggle_pause();
         }
         let keys = [
             (Dir::Left, [KeyCode::Left, KeyCode::A, KeyCode::H]),
@@ -336,61 +396,66 @@ impl App {
         }
     }
 
-    fn draw_background(&self) {
-        let theme = self.theme();
-        clear_background(theme.bg_bottom);
-        let bands = 48;
-        let h = screen_height() / bands as f32;
-        for i in 0..bands {
-            let color = mix(theme.bg_top, theme.bg_bottom, i as f32 / bands as f32);
-            draw_rectangle(0.0, i as f32 * h, screen_width(), h + 1.0, color);
-        }
-    }
-
     fn draw_menu(&mut self, view: View) {
         let theme = self.theme();
-        let time = get_time() as f32;
-
-        // Плавающие плитки на фоне.
-        for i in 0..9 {
-            let f = i as f32;
-            let side = 46.0 + (i % 3) as f32 * 18.0;
-            let x = (f * 137.0) % (WIDTH - side);
-            let y = HEIGHT - (time * (14.0 + f * 3.0) + f * 191.0) % (HEIGHT + side * 2.0);
-            let value = 2u32 << i;
-            let sway = (time * 0.7 + f).sin() * 12.0;
-            view.tile(Rect::new(x + sway, y, side, side), value, theme.tile(value), &self.black, 0.14);
-        }
 
         // Логотип из четырёх плиток.
-        for (i, (digit, value)) in [("2", 8), ("0", 64), ("4", 512), ("8", 2048)].iter().enumerate() {
-            let bob = (time * 2.0 - i as f32 * 0.6).sin() * 6.0;
-            let r = Rect::new(76.0 + i as f32 * 104.0, 130.0 + bob, 96.0, 96.0);
-            let (bg, fg) = theme.tile(*value);
-            view.rrect(Rect::new(r.x, r.y + 5.0, r.w, r.h), 16.0, Color::new(0.0, 0.0, 0.0, 0.22));
-            view.rrect(r, 16.0, bg);
-            view.text(digit, r.center(), 62.0, &self.black, fg);
+        let logo = Rect::new(108.0, 186.0, 344.0, 80.0);
+        if self.click.is_some_and(|p| logo.contains(p)) {
+            self.click = None;
+            self.poke_logo();
+            for (i, value) in [8, 64, 512, 2048].into_iter().enumerate() {
+                let center = vec2(logo.x + 40.0 + i as f32 * 88.0, logo.y + 40.0);
+                self.effects.burst(center, 40.0, theme.tile(value).0, 14, 220.0);
+            }
+        }
+        for (i, (digit, value)) in [("2", 8), ("0", 64), ("4", 512), ("8", 2048)].into_iter().enumerate() {
+            let k = self.wave(i);
+            let base = Rect::new(logo.x + i as f32 * 88.0, logo.y - 22.0 * k, 80.0, 80.0);
+            let r = scaled(base, 1.0 + 0.15 * k);
+            let (bg, fg) = theme.tile(value);
+            view.rrect(r, r.w * 0.2, bg);
+            view.text(digit, r.center(), r.w * 0.6, &self.black, fg);
         }
 
-        let wide = |y| Rect::new(120.0, y, 320.0, 58.0);
+        // Две кнопки — ровно по центру экрана.
+        let wide = |y| Rect::new(150.0, y, 260.0, 56.0);
+        let top = HEIGHT / 2.0 - 62.0;
         let resume = self.can_resume();
-        if self.button(view, "resume", wide(300.0), "Продолжить", resume, resume) {
+        if self.button(view, "resume", wide(top), "Продолжить", resume, resume) {
             return self.resume();
         }
-        if self.confirm_button(view, "new", wide(376.0), "Новая игра", !resume, resume) {
+        if self.confirm_button(view, "new", wide(top + 68.0), "Новая игра", !resume, resume) {
             return self.new_game();
         }
 
         let best = format!("Рекорд: {}", self.save.best);
-        view.text(&best, vec2(WIDTH / 2.0, 490.0), 22.0, &self.bold, theme.text_soft);
+        view.text(&best, vec2(WIDTH / 2.0, top + 160.0), 18.0, &self.bold, theme.text_soft);
     }
 
     fn score_box(&self, view: View, r: Rect, title: &str, value: u32) {
         let theme = self.theme();
-        view.rrect(r, 14.0, theme.panel);
-        let soft = Color::new(1.0, 1.0, 1.0, 0.6);
-        view.text(title, vec2(r.x + r.w / 2.0, r.y + 19.0), 14.0, &self.bold, soft);
-        view.text(&value.to_string(), vec2(r.x + r.w / 2.0, r.y + 45.0), 26.0, &self.black, WHITE);
+        view.rrect(r, 18.0, theme.panel);
+        view.text(title, vec2(r.x + r.w / 2.0, r.y + 19.0), 12.0, &self.bold, theme.text_soft);
+        view.text(&value.to_string(), vec2(r.x + r.w / 2.0, r.y + 45.0), 26.0, &self.black, theme.text);
+    }
+
+    /// Заголовок «2048» на экране игры; по нажатию цифры подпрыгивают.
+    fn draw_title(&mut self, view: View) {
+        let theme = self.theme();
+        if self.click.is_some_and(|p| Rect::new(24.0, 24.0, 170.0, 56.0).contains(p)) {
+            self.click = None;
+            self.poke_logo();
+        }
+        let mut x = 26.0;
+        for (i, digit) in ["2", "0", "4", "8"].into_iter().enumerate() {
+            let k = self.wave(i);
+            let width = view.text_width(digit, 58.0, &self.black);
+            let color = mix(theme.text, theme.accent, k);
+            let center = vec2(x + width / 2.0, 52.0 - 16.0 * k);
+            view.text(digit, center, 58.0 * (1.0 + 0.2 * k), &self.black, color);
+            x += width;
+        }
     }
 
     fn draw_board(&self, view: View, game: &Game) {
@@ -448,24 +513,31 @@ impl App {
         };
         let theme = self.theme();
 
-        view.text("2048", vec2(104.0, 52.0), 58.0, &self.black, theme.text);
+        // Пока открыто окно, то, что под ним, не нажимается; кроме паузы.
+        let paused = self.overlay == Some(Overlay::Pause);
+        let mut held = if self.overlay.is_some() { self.click.take() } else { None };
+
+        self.draw_title(view);
         let goal = format!("цель: {}", game.target());
-        view.text(&goal, vec2(104.0, 90.0), 16.0, &self.bold, theme.text_soft);
+        view.text(&goal, vec2(90.0, 96.0), 15.0, &self.bold, theme.text_soft);
         self.score_box(view, Rect::new(284.0, 24.0, 124.0, 68.0), "СЧЁТ", self.shown_score.round() as u32);
         self.score_box(view, Rect::new(412.0, 24.0, 124.0, 68.0), "РЕКОРД", self.save.best);
 
-        // Пока открыто окно, кнопки под ним не нажимаются.
-        let click = if self.overlay.is_some() { self.click.take() } else { None };
-
-        if self.button(view, "menu", Rect::new(24.0, 114.0, 130.0, 46.0), "Меню", false, true) {
-            return self.go(Screen::Menu);
+        if self.overlay.is_none() || paused {
+            if paused {
+                self.click = held.take();
+            }
+            if self.pause_button(view, Rect::new(488.0, 112.0, 48.0, 48.0), paused) {
+                self.toggle_pause();
+            }
         }
 
         let shaken = view.shifted(self.effects.offset());
         self.draw_board(shaken, &game);
 
         self.effects.draw_floaters(view, &self.black, theme.accent);
-        self.click = click;
+        // Клик, не забранный кнопкой паузы, достаётся окну.
+        self.click = held.or(self.click);
         self.draw_overlay(view, &game);
     }
 
@@ -476,10 +548,11 @@ impl App {
         }
         let theme = self.theme();
         let k = ease_out_cubic(self.overlay_time / 0.35);
-        view.rrect(BOARD, 20.0, with_alpha(theme.bg_bottom, 0.86 * k));
+        view.rrect(BOARD, 20.0, with_alpha(theme.bg, 0.92 * k));
         let view = view.shifted(vec2(0.0, (1.0 - k) * 30.0));
 
         let (title, subtitle) = match overlay {
+            Overlay::Pause => ("Пауза", format!("Счёт: {}", game.score())),
             Overlay::Win => ("Победа!", format!("Плитка {} собрана", game.target())),
             Overlay::Over if game.score() > self.record_before => {
                 ("Новый рекорд!", format!("Ходов больше нет · {} очков", game.score()))
@@ -491,6 +564,13 @@ impl App {
 
         let wide = |y| Rect::new(160.0, y, 240.0, 52.0);
         match overlay {
+            Overlay::Pause => {
+                if self.button(view, "to-menu", wide(420.0), "В меню", true, true) {
+                    self.go(Screen::Menu);
+                } else if self.confirm_button(view, "restart", wide(484.0), "Заново", false, true) {
+                    self.new_game();
+                }
+            }
             Overlay::Win => {
                 if self.button(view, "keep", wide(420.0), "Играть дальше", true, true) {
                     self.overlay = None;
@@ -518,14 +598,14 @@ impl App {
         self.input(view);
         self.update(get_frame_time().min(0.05));
 
-        self.draw_background();
+        clear_background(self.theme().bg);
         match self.screen {
             Screen::Menu => self.draw_menu(view),
             Screen::Playing => self.draw_game(view),
         }
         self.effects.draw_particles(view);
         if self.fade > 0.0 {
-            let color = with_alpha(self.theme().bg_bottom, self.fade);
+            let color = with_alpha(self.theme().bg, self.fade);
             draw_rectangle(0.0, 0.0, screen_width(), screen_height(), color);
         }
     }
@@ -566,6 +646,7 @@ async fn main() {
         record_before: 0,
         fade: 1.0,
         fullscreen: false,
+        logo_age: LOGO_TIME,
     };
     macroquad::rand::srand(seed());
 

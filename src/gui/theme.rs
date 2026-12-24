@@ -3,8 +3,7 @@
 use macroquad::prelude::Color;
 
 pub struct Theme {
-    pub bg_top: Color,
-    pub bg_bottom: Color,
+    pub bg: Color,
     pub board: Color,
     pub cell: Color,
     pub panel: Color,
@@ -33,11 +32,10 @@ pub fn mix(a: Color, b: Color, t: f32) -> Color {
 impl Theme {
     pub fn new() -> Self {
         Theme {
-            bg_top: hex(0xFBF8F1),
-            bg_bottom: hex(0xF0E9DD),
-            board: hex(0xBBADA0),
-            cell: hex(0xCDC1B4),
-            panel: hex(0xBBADA0),
+            bg: hex(0xFAF8F4),
+            board: hex(0xD3CABE),
+            cell: hex(0xE0D9CF),
+            panel: hex(0xEEE9E1),
             text: hex(0x5F554C),
             text_soft: hex(0x948879),
             accent: hex(0xE8835A),

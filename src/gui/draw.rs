@@ -66,6 +66,10 @@ impl View {
         }
     }
 
+    pub fn triangle(self, a: Vec2, b: Vec2, c: Vec2, color: Color) {
+        draw_triangle(self.to_screen(a), self.to_screen(b), self.to_screen(c), color);
+    }
+
     pub fn circle(self, p: Vec2, radius: f32, color: Color) {
         let p = self.to_screen(p);
         draw_circle(p.x, p.y, radius * self.scale, color);
@@ -122,7 +126,7 @@ impl View {
         );
     }
 
-    /// Плитка с тенью, бликом и свечением для крупных значений.
+    /// Плоская плитка со свечением для крупных значений.
     pub fn tile(self, r: Rect, value: u32, colors: (Color, Color), font: &Font, alpha: f32) {
         let (bg, fg) = colors;
         let radius = r.w * 0.12;
@@ -131,14 +135,10 @@ impl View {
             for i in 1..=4 {
                 let g = i as f32 * r.w * 0.025;
                 let glow = Rect::new(r.x - g, r.y - g, r.w + g * 2.0, r.h + g * 2.0);
-                self.rrect(glow, radius + g, with_alpha(bg, 0.07 * pulse * alpha));
+                self.rrect(glow, radius + g, with_alpha(bg, 0.05 * pulse * alpha));
             }
         }
-        let shadow = Rect::new(r.x, r.y + r.h * 0.045, r.w, r.h);
-        self.rrect(shadow, radius, Color::new(0.0, 0.0, 0.0, 0.22 * alpha));
         self.rrect(r, radius, with_alpha(bg, alpha));
-        let shine = Rect::new(r.x + r.w * 0.08, r.y + r.h * 0.06, r.w * 0.84, r.h * 0.28);
-        self.rrect(shine, radius * 0.8, Color::new(1.0, 1.0, 1.0, 0.09 * alpha));
 
         let label = value.to_string();
         let mut size = r.w * 0.46;
